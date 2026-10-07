@@ -73,6 +73,20 @@ export const creativeTextHighlightSchema = z.object({
   color: z.string().min(1).max(100),
 });
 
+/**
+ * One run of a text element's copy with its own weight, colour or style, so
+ * a line can mix bold and regular. The runs' text concatenates to the
+ * element's `text`; a run that omits a field inherits the element's value.
+ */
+export const creativeTextSpanSchema = z.object({
+  text: z.string().max(10_000),
+  fontWeight: z.enum(["400", "500", "600", "700", "800"]).optional(),
+  fill: z.string().min(1).max(100).optional(),
+  italic: z.boolean().optional(),
+  underline: z.boolean().optional(),
+  strikethrough: z.boolean().optional(),
+});
+
 export const creativeTextElementSchema = z.object({
   ...creativeElementBase,
   type: z.literal("text"),
@@ -99,6 +113,12 @@ export const creativeTextElementSchema = z.object({
   shadow: creativeTextShadowSchema.optional(),
   outline: creativeTextOutlineSchema.optional(),
   highlight: creativeTextHighlightSchema.optional(),
+  /**
+   * Mixed styling within the copy. Only honoured while the runs' text still
+   * concatenates to `text`; an edit that changes the text without updating
+   * the runs simply falls back to the element-wide style.
+   */
+  spans: z.array(creativeTextSpanSchema).max(200).optional(),
 });
 
 export const creativeShapeElementSchema = z.object({
@@ -124,6 +144,7 @@ export const creativeShapeElementSchema = z.object({
   stroke: z.string().min(1).max(100),
   strokeWidth: z.number().min(0).max(128),
   radius: z.number().min(0).max(4096),
+  shadow: creativeShadowSchema.optional(),
 });
 
 export const creativeDitherEffectSchema = z.object({
@@ -317,6 +338,7 @@ export const creativeVectorElementSchema = z.object({
   assetUrl: z.string().min(1).max(2048).optional(),
   fill: z.string().min(1).max(100),
   recolorable: z.boolean(),
+  shadow: creativeShadowSchema.optional(),
   source: z.object({
     provider: z.enum(["iconify", "open-doodles", "stencil", "svgl"]),
     assetId: z.string().min(1).max(200),
@@ -606,6 +628,7 @@ export const creativeDocumentSchema = z.object({
 export type CreativeCanvas = z.infer<typeof creativeCanvasSchema>;
 export type CreativeTextElement = z.infer<typeof creativeTextElementSchema>;
 export type CreativeTextShadow = z.infer<typeof creativeTextShadowSchema>;
+export type CreativeTextSpan = z.infer<typeof creativeTextSpanSchema>;
 export type CreativeTextOutline = z.infer<typeof creativeTextOutlineSchema>;
 export type CreativeTextHighlight = z.infer<typeof creativeTextHighlightSchema>;
 export type CreativeShapeElement = z.infer<typeof creativeShapeElementSchema>;
@@ -887,6 +910,8 @@ export const creativeCommandSchema = z.discriminatedUnion("type", [
       shadow: creativeTextShadowSchema.optional(),
       outline: creativeTextOutlineSchema.optional(),
       highlight: creativeTextHighlightSchema.optional(),
+      /** Null clears mixed styling back to the element-wide style. */
+      spans: z.array(creativeTextSpanSchema).max(200).nullable().optional(),
     }),
   }),
   z.object({
@@ -917,6 +942,7 @@ export const creativeCommandSchema = z.discriminatedUnion("type", [
       stroke: z.string().min(1).max(100).optional(),
       strokeWidth: z.number().min(0).max(128).optional(),
       radius: z.number().min(0).max(4096).optional(),
+      shadow: creativeShadowSchema.optional(),
     }),
   }),
   z.object({
@@ -988,6 +1014,7 @@ export const creativeCommandSchema = z.discriminatedUnion("type", [
     elementId: z.string().min(1),
     changes: z.object({
       fill: z.string().min(1).max(100).optional(),
+      shadow: creativeShadowSchema.optional(),
     }),
   }),
   z.object({
@@ -1266,10 +1293,18 @@ function applyCommand(
         command.pageId,
         command.elementId,
         "text",
-        (element) => ({
-          ...element,
-          ...command.changes,
-        }),
+        (element) => {
+          const { spans, ...changes } = command.changes;
+          if (spans === null) {
+            const { spans: _cleared, ...rest } = element;
+            return { ...rest, ...changes };
+          }
+          return {
+            ...element,
+            ...changes,
+            ...(spans === undefined ? {} : { spans }),
+          };
+        },
       );
     case "shape.update":
       return updateTypedElement(
@@ -2261,8 +2296,7 @@ export function sanitizeSvg(input: string): SanitizeSvgResult {
     };
   }
   // Drop an XML prolog / doctype (a DOCTYPE with entities is a classic vector).
-  svg = svg
-    .replace(/^<\?xml[^>]*\?>\s*/i, "");
+  svg = svg.replace(/^<\?xml[^>]*\?>\s*/i, "");
   if (/<!DOCTYPE|<!ENTITY/i.test(svg))
     return { ok: false, reason: "DOCTYPE/ENTITY declarations are not allowed" };
 
@@ -2348,4 +2382,856 @@ export function sanitizeSvg(input: string): SanitizeSvgResult {
   svg = rootTag + svg.slice(rootMatch[0].length);
 
   return { ok: true, value: { svg, viewBox } };
+}
+
+/* ------------------------------------------------------------------ *
+ * SVG parts (inlined for the same reason as the sanitiser: plain Node loads
+ * this package as TS source in production and cannot resolve a sibling
+ * module import).
+ * ------------------------------------------------------------------ */
+
+/**
+ * Split one SVG into independently placeable parts.
+ *
+ * An agent likes to draw a whole slide's worth of graphics as one SVG on a
+ * full-canvas viewBox: every icon lands exactly where it meant it to. In the
+ * editor that is one element the size of the slide, so a person who wants to
+ * nudge a single icon has to move the whole sheet. This module measures each
+ * top-level shape or <g> of such an SVG and rewrites it as its own standalone
+ * SVG whose viewBox is its tight bounding box, so each becomes an element
+ * with its own handles while still landing on exactly the same pixels.
+ *
+ * Measurement is done by reading the markup, not by rendering: rects,
+ * circles, ellipses, lines, polylines, polygons, paths (every command
+ * including arcs) and nested groups with transforms. Anything it cannot
+ * measure (<use>, <text>, <image>, unknown tags) makes the whole split bail
+ * out, and the caller keeps the single element it would have made anyway.
+ */
+
+export interface SvgBox {
+  minX: number;
+  minY: number;
+  width: number;
+  height: number;
+}
+
+export interface SvgPart {
+  /** A standalone SVG for this part, viewBox = its bounding box. */
+  svg: string;
+  /** Bounding box in the coordinates of the source viewBox. */
+  box: SvgBox;
+  /** The part's own id or data-name, when the author gave it one. */
+  name?: string;
+}
+
+type Attrs = Record<string, string>;
+
+interface Node {
+  tag: string;
+  attrs: Attrs;
+  children: Node[];
+  /** Exact source of the element, opening tag to closing tag. */
+  outer: string;
+  /** Exact source between the tags (empty for self-closing). */
+  inner: string;
+}
+
+/** Tags that carry no geometry of their own and are shared by every part. */
+const SHARED_TAGS = new Set([
+  "defs",
+  "style",
+  "title",
+  "desc",
+  "metadata",
+  "lineargradient",
+  "radialgradient",
+  "pattern",
+  "clippath",
+  "mask",
+  "symbol",
+  "filter",
+  "marker",
+]);
+
+/** Root attributes that describe the viewport, not the drawing. */
+const ROOT_VIEWPORT_ATTRS = new Set([
+  "xmlns",
+  "xmlns:xlink",
+  "viewbox",
+  "width",
+  "height",
+  "version",
+  "preserveaspectratio",
+  "id",
+  "class",
+  "xml:space",
+  "baseprofile",
+]);
+
+// ---------------------------------------------------------------- parsing
+
+const ATTR_RE = /([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+
+function parseAttrs(source: string): Attrs {
+  const attrs: Attrs = {};
+  for (const match of source.matchAll(ATTR_RE)) {
+    const key = match[1];
+    if (key) attrs[key.toLowerCase()] = match[2] ?? match[3] ?? "";
+  }
+  return attrs;
+}
+
+/**
+ * A small recursive-descent parser over element tags. Comments, CDATA and
+ * processing instructions are skipped; text between tags is kept only as
+ * part of a node's `inner` source.
+ */
+function parseElements(svg: string): Node | null {
+  let pos = 0;
+  const length = svg.length;
+
+  const skipNonTags = () => {
+    for (;;) {
+      const lt = svg.indexOf("<", pos);
+      if (lt < 0) return -1;
+      if (svg.startsWith("<!--", lt)) {
+        const end = svg.indexOf("-->", lt + 4);
+        pos = end < 0 ? length : end + 3;
+        continue;
+      }
+      if (svg.startsWith("<![CDATA[", lt)) {
+        const end = svg.indexOf("]]>", lt + 9);
+        pos = end < 0 ? length : end + 3;
+        continue;
+      }
+      if (svg.startsWith("<?", lt) || svg.startsWith("<!", lt)) {
+        const end = svg.indexOf(">", lt + 2);
+        pos = end < 0 ? length : end + 1;
+        continue;
+      }
+      return lt;
+    }
+  };
+
+  const readTagEnd = (start: number): number => {
+    // Attribute values may contain ">" so honour quotes.
+    let quote: string | null = null;
+    for (let i = start + 1; i < length; i += 1) {
+      const ch = svg[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === ">") return i;
+    }
+    return -1;
+  };
+
+  const parseNode = (): Node | null | "close" => {
+    const lt = skipNonTags();
+    if (lt < 0) return null;
+    const gt = readTagEnd(lt);
+    if (gt < 0) return null;
+    const tagSource = svg.slice(lt + 1, gt);
+    if (tagSource.startsWith("/")) {
+      pos = gt + 1;
+      return "close";
+    }
+    const selfClosing = tagSource.endsWith("/");
+    const body = selfClosing ? tagSource.slice(0, -1) : tagSource;
+    const nameMatch = body.match(/^\s*([^\s/>]+)/);
+    if (!nameMatch?.[1]) return null;
+    const tag = nameMatch[1].toLowerCase();
+    const attrs = parseAttrs(body.slice(nameMatch[0].length));
+    pos = gt + 1;
+    if (selfClosing) {
+      return {
+        tag,
+        attrs,
+        children: [],
+        outer: svg.slice(lt, gt + 1),
+        inner: "",
+      };
+    }
+    const innerStart = pos;
+    const children: Node[] = [];
+    for (;;) {
+      const before = pos;
+      const child = parseNode();
+      if (child === null) {
+        // Unterminated element: treat the rest as its body.
+        return {
+          tag,
+          attrs,
+          children,
+          outer: svg.slice(lt),
+          inner: svg.slice(innerStart),
+        };
+      }
+      if (child === "close") {
+        const closeStart = svg.lastIndexOf("<", pos - 1);
+        return {
+          tag,
+          attrs,
+          children,
+          outer: svg.slice(lt, pos),
+          inner: svg.slice(
+            innerStart,
+            closeStart < before ? before : closeStart,
+          ),
+        };
+      }
+      children.push(child);
+    }
+  };
+
+  const root = parseNode();
+  return root && root !== "close" ? root : null;
+}
+
+// ------------------------------------------------------------- geometry
+
+type Matrix = [number, number, number, number, number, number];
+const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
+
+function multiply(m: Matrix, n: Matrix): Matrix {
+  return [
+    m[0] * n[0] + m[2] * n[1],
+    m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3],
+    m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4],
+    m[1] * n[4] + m[3] * n[5] + m[5],
+  ];
+}
+
+function numbersIn(source: string): number[] {
+  return (source.match(/-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []).map(
+    Number,
+  );
+}
+
+function parseTransform(value: string | undefined): Matrix | null {
+  if (!value) return IDENTITY;
+  let m: Matrix = IDENTITY;
+  const re = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
+  let matched = false;
+  for (const match of value.matchAll(re)) {
+    matched = true;
+    const args = numbersIn(match[2] ?? "");
+    let t: Matrix;
+    switch ((match[1] ?? "").toLowerCase()) {
+      case "translate":
+        t = [1, 0, 0, 1, args[0] ?? 0, args[1] ?? 0];
+        break;
+      case "scale":
+        t = [args[0] ?? 1, 0, 0, args[1] ?? args[0] ?? 1, 0, 0];
+        break;
+      case "rotate": {
+        const angle = ((args[0] ?? 0) * Math.PI) / 180;
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const cx = args[1] ?? 0;
+        const cy = args[2] ?? 0;
+        t = multiply(
+          multiply([1, 0, 0, 1, cx, cy], [cos, sin, -sin, cos, 0, 0]),
+          [1, 0, 0, 1, -cx, -cy],
+        );
+        break;
+      }
+      case "skewx":
+        t = [1, 0, Math.tan(((args[0] ?? 0) * Math.PI) / 180), 1, 0, 0];
+        break;
+      case "skewy":
+        t = [1, Math.tan(((args[0] ?? 0) * Math.PI) / 180), 0, 1, 0, 0];
+        break;
+      case "matrix": {
+        const [a, b, c, d, e, f] = args;
+        if (
+          a === undefined ||
+          b === undefined ||
+          c === undefined ||
+          d === undefined ||
+          e === undefined ||
+          f === undefined
+        ) {
+          return null;
+        }
+        t = [a, b, c, d, e, f];
+        break;
+      }
+      default:
+        return null;
+    }
+    m = multiply(m, t);
+  }
+  return matched ? m : IDENTITY;
+}
+
+interface Bounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+function emptyBounds(): Bounds {
+  return {
+    minX: Number.POSITIVE_INFINITY,
+    minY: Number.POSITIVE_INFINITY,
+    maxX: Number.NEGATIVE_INFINITY,
+    maxY: Number.NEGATIVE_INFINITY,
+  };
+}
+
+function extend(b: Bounds, x: number, y: number) {
+  if (x < b.minX) b.minX = x;
+  if (x > b.maxX) b.maxX = x;
+  if (y < b.minY) b.minY = y;
+  if (y > b.maxY) b.maxY = y;
+}
+
+function isEmpty(b: Bounds) {
+  return !(b.minX <= b.maxX && b.minY <= b.maxY);
+}
+
+function transformBounds(b: Bounds, m: Matrix): Bounds {
+  const out = emptyBounds();
+  const corners: Array<[number, number]> = [
+    [b.minX, b.minY],
+    [b.maxX, b.minY],
+    [b.minX, b.maxY],
+    [b.maxX, b.maxY],
+  ];
+  for (const [x, y] of corners) {
+    extend(out, m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+  }
+  return out;
+}
+
+/** Bounding box of a path's `d`, every command including arcs. */
+function pathBounds(d: string): Bounds | null {
+  const b = emptyBounds();
+  let i = 0;
+  const n = d.length;
+  let command = "";
+  let x = 0;
+  let y = 0;
+  let startX = 0;
+  let startY = 0;
+  let lastCx: number | null = null;
+  let lastCy: number | null = null;
+  let lastCommand = "";
+
+  const skipSeparators = () => {
+    while (i < n && /[\s,]/.test(d.charAt(i))) i += 1;
+  };
+  const peekNumber = () => {
+    skipSeparators();
+    return i < n && /[-+.\d]/.test(d.charAt(i));
+  };
+  const readNumber = (): number | null => {
+    skipSeparators();
+    const match = d.slice(i).match(/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/i);
+    if (!match) return null;
+    i += match[0].length;
+    return Number(match[0]);
+  };
+  /** Read exactly `count` numbers, or null when any is missing. */
+  const readNumbers = (count: number): number[] | null => {
+    const out: number[] = [];
+    for (let k = 0; k < count; k += 1) {
+      const value = readNumber();
+      if (value === null) return null;
+      out.push(value);
+    }
+    return out;
+  };
+  const readFlag = (): number | null => {
+    skipSeparators();
+    if (i < n && (d[i] === "0" || d[i] === "1")) {
+      const flag = Number(d[i]);
+      i += 1;
+      return flag;
+    }
+    return null;
+  };
+
+  const cubic = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    x3: number,
+    y3: number,
+  ) => {
+    extend(b, x0, y0);
+    extend(b, x3, y3);
+    for (const [p0, p1, p2, p3, axis] of [
+      [x0, x1, x2, x3, "x"],
+      [y0, y1, y2, y3, "y"],
+    ] as const) {
+      // Roots of the derivative: a t^2 + b t + c = 0.
+      const a = -p0 + 3 * p1 - 3 * p2 + p3;
+      const bb = 2 * (p0 - 2 * p1 + p2);
+      const c = p1 - p0;
+      const ts: number[] = [];
+      if (Math.abs(a) < 1e-12) {
+        if (Math.abs(bb) > 1e-12) ts.push(-c / bb);
+      } else {
+        const disc = bb * bb - 4 * a * c;
+        if (disc >= 0) {
+          const root = Math.sqrt(disc);
+          ts.push((-bb + root) / (2 * a), (-bb - root) / (2 * a));
+        }
+      }
+      for (const t of ts) {
+        if (t <= 0 || t >= 1) continue;
+        const mt = 1 - t;
+        const value =
+          mt * mt * mt * p0 +
+          3 * mt * mt * t * p1 +
+          3 * mt * t * t * p2 +
+          t * t * t * p3;
+        if (axis === "x") extend(b, value, y0);
+        else extend(b, x0, value);
+      }
+    }
+  };
+
+  const quadratic = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+  ) => {
+    // Elevate to a cubic; the bounds are identical.
+    cubic(
+      x0,
+      y0,
+      x0 + (2 / 3) * (x1 - x0),
+      y0 + (2 / 3) * (y1 - y0),
+      x2 + (2 / 3) * (x1 - x2),
+      y2 + (2 / 3) * (y1 - y2),
+      x2,
+      y2,
+    );
+  };
+
+  const arc = (
+    x0: number,
+    y0: number,
+    rx: number,
+    ry: number,
+    rotation: number,
+    large: number,
+    sweep: number,
+    x1: number,
+    y1: number,
+  ) => {
+    extend(b, x0, y0);
+    extend(b, x1, y1);
+    rx = Math.abs(rx);
+    ry = Math.abs(ry);
+    if (rx === 0 || ry === 0) return;
+    // Endpoint to centre parameterisation (SVG implementation notes F.6.5).
+    const phi = (rotation * Math.PI) / 180;
+    const cos = Math.cos(phi);
+    const sin = Math.sin(phi);
+    const dx = (x0 - x1) / 2;
+    const dy = (y0 - y1) / 2;
+    const x1p = cos * dx + sin * dy;
+    const y1p = -sin * dx + cos * dy;
+    const lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lambda > 1) {
+      rx *= Math.sqrt(lambda);
+      ry *= Math.sqrt(lambda);
+    }
+    const num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let factor = den === 0 ? 0 : Math.sqrt(Math.max(0, num / den));
+    if (large === sweep) factor = -factor;
+    const cxp = (factor * rx * y1p) / ry;
+    const cyp = (-factor * ry * x1p) / rx;
+    const cx = cos * cxp - sin * cyp + (x0 + x1) / 2;
+    const cy = sin * cxp + cos * cyp + (y0 + y1) / 2;
+    const angle = (ux: number, uy: number, vx: number, vy: number) => {
+      const dot = ux * vx + uy * vy;
+      const len = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+      let a = Math.acos(Math.max(-1, Math.min(1, dot / len)));
+      if (ux * vy - uy * vx < 0) a = -a;
+      return a;
+    };
+    const theta = angle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+    let delta = angle(
+      (x1p - cxp) / rx,
+      (y1p - cyp) / ry,
+      (-x1p - cxp) / rx,
+      (-y1p - cyp) / ry,
+    );
+    if (!sweep && delta > 0) delta -= 2 * Math.PI;
+    if (sweep && delta < 0) delta += 2 * Math.PI;
+    const steps = 32;
+    for (let s = 1; s < steps; s += 1) {
+      const t = theta + (delta * s) / steps;
+      const ex = rx * Math.cos(t);
+      const ey = ry * Math.sin(t);
+      extend(b, cos * ex - sin * ey + cx, sin * ex + cos * ey + cy);
+    }
+  };
+
+  while (i < n) {
+    skipSeparators();
+    if (i >= n) break;
+    const ch = d.charAt(i);
+    if (/[A-Za-z]/.test(ch)) {
+      command = ch;
+      i += 1;
+    } else if (!command) {
+      return null;
+    } else if (command === "M") command = "L";
+    else if (command === "m") command = "l";
+    const relative = command === command.toLowerCase();
+    const upper = command.toUpperCase();
+    if (upper === "Z") {
+      x = startX;
+      y = startY;
+      lastCommand = "Z";
+      continue;
+    }
+    if (upper !== "Z" && !peekNumber()) return null;
+    switch (upper) {
+      case "M":
+      case "L": {
+        const px = readNumber();
+        const py = readNumber();
+        if (px === null || py === null) return null;
+        x = relative ? x + px : px;
+        y = relative ? y + py : py;
+        if (upper === "M") {
+          startX = x;
+          startY = y;
+        }
+        extend(b, x, y);
+        break;
+      }
+      case "H": {
+        const px = readNumber();
+        if (px === null) return null;
+        x = relative ? x + px : px;
+        extend(b, x, y);
+        break;
+      }
+      case "V": {
+        const py = readNumber();
+        if (py === null) return null;
+        y = relative ? y + py : py;
+        extend(b, x, y);
+        break;
+      }
+      case "C": {
+        const v = readNumbers(6);
+        if (!v) return null;
+        const [x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = v;
+        const ax1 = relative ? x + x1 : x1;
+        const ay1 = relative ? y + y1 : y1;
+        const ax2 = relative ? x + x2 : x2;
+        const ay2 = relative ? y + y2 : y2;
+        const ax3 = relative ? x + x3 : x3;
+        const ay3 = relative ? y + y3 : y3;
+        cubic(x, y, ax1, ay1, ax2, ay2, ax3, ay3);
+        lastCx = ax2;
+        lastCy = ay2;
+        x = ax3;
+        y = ay3;
+        break;
+      }
+      case "S": {
+        const v = readNumbers(4);
+        if (!v) return null;
+        const [x2 = 0, y2 = 0, x3 = 0, y3 = 0] = v;
+        const reflect = lastCommand === "C" || lastCommand === "S";
+        const ax1: number = reflect && lastCx !== null ? 2 * x - lastCx : x;
+        const ay1: number = reflect && lastCy !== null ? 2 * y - lastCy : y;
+        const ax2 = relative ? x + x2 : x2;
+        const ay2 = relative ? y + y2 : y2;
+        const ax3 = relative ? x + x3 : x3;
+        const ay3 = relative ? y + y3 : y3;
+        cubic(x, y, ax1, ay1, ax2, ay2, ax3, ay3);
+        lastCx = ax2;
+        lastCy = ay2;
+        x = ax3;
+        y = ay3;
+        break;
+      }
+      case "Q": {
+        const v = readNumbers(4);
+        if (!v) return null;
+        const [x1 = 0, y1 = 0, x2 = 0, y2 = 0] = v;
+        const ax1 = relative ? x + x1 : x1;
+        const ay1 = relative ? y + y1 : y1;
+        const ax2 = relative ? x + x2 : x2;
+        const ay2 = relative ? y + y2 : y2;
+        quadratic(x, y, ax1, ay1, ax2, ay2);
+        lastCx = ax1;
+        lastCy = ay1;
+        x = ax2;
+        y = ay2;
+        break;
+      }
+      case "T": {
+        const px = readNumber();
+        const py = readNumber();
+        if (px === null || py === null) return null;
+        const reflect = lastCommand === "Q" || lastCommand === "T";
+        const ax1: number = reflect && lastCx !== null ? 2 * x - lastCx : x;
+        const ay1: number = reflect && lastCy !== null ? 2 * y - lastCy : y;
+        const ax2 = relative ? x + px : px;
+        const ay2 = relative ? y + py : py;
+        quadratic(x, y, ax1, ay1, ax2, ay2);
+        lastCx = ax1;
+        lastCy = ay1;
+        x = ax2;
+        y = ay2;
+        break;
+      }
+      case "A": {
+        const rx = readNumber();
+        const ry = readNumber();
+        const rotation = readNumber();
+        const large = readFlag();
+        const sweep = readFlag();
+        const px = readNumber();
+        const py = readNumber();
+        if (
+          rx === null ||
+          ry === null ||
+          rotation === null ||
+          large === null ||
+          sweep === null ||
+          px === null ||
+          py === null
+        ) {
+          return null;
+        }
+        const ax = relative ? x + px : px;
+        const ay = relative ? y + py : py;
+        arc(x, y, rx, ry, rotation, large, sweep, ax, ay);
+        x = ax;
+        y = ay;
+        break;
+      }
+      default:
+        return null;
+    }
+    lastCommand = upper;
+  }
+  return isEmpty(b) ? null : b;
+}
+
+interface Inherited {
+  matrix: Matrix;
+  /** Half the stroke width, in local units; 0 when nothing is stroked. */
+  strokePad: number;
+}
+
+function number(value: string | undefined, fallback = 0): number {
+  if (value === undefined) return fallback;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/** Stroke padding after this element's own stroke attributes are applied. */
+function strokePadFor(attrs: Attrs, inherited: number): number {
+  const stroke = attrs.stroke;
+  const width = attrs["stroke-width"];
+  if (stroke === "none") return 0;
+  if (stroke && width !== undefined) return number(width, 1) / 2;
+  if (stroke) return inherited > 0 ? inherited : 0.5;
+  if (width !== undefined) return inherited > 0 ? number(width, 1) / 2 : 0;
+  return inherited;
+}
+
+/**
+ * Bounds of one node in the coordinates of the root viewBox. `undefined`
+ * means the node draws nothing (skip it); `null` means it could not be
+ * measured (abort the split).
+ */
+function nodeBounds(
+  node: Node,
+  inherited: Inherited,
+): Bounds | null | undefined {
+  const { tag, attrs } = node;
+  if (SHARED_TAGS.has(tag)) return undefined;
+  const own = parseTransform(attrs.transform);
+  if (!own) return null;
+  const matrix = multiply(inherited.matrix, own);
+  const strokePad = strokePadFor(attrs, inherited.strokePad);
+  let local: Bounds | null = null;
+  switch (tag) {
+    case "g": {
+      const union = emptyBounds();
+      for (const child of node.children) {
+        const childBounds = nodeBounds(child, { matrix, strokePad });
+        if (childBounds === null) return null;
+        if (childBounds === undefined) continue;
+        extend(union, childBounds.minX, childBounds.minY);
+        extend(union, childBounds.maxX, childBounds.maxY);
+      }
+      return isEmpty(union) ? undefined : union;
+    }
+    case "rect": {
+      const x = number(attrs.x);
+      const y = number(attrs.y);
+      const w = number(attrs.width);
+      const h = number(attrs.height);
+      local = { minX: x, minY: y, maxX: x + w, maxY: y + h };
+      break;
+    }
+    case "circle": {
+      const cx = number(attrs.cx);
+      const cy = number(attrs.cy);
+      const r = number(attrs.r);
+      local = { minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r };
+      break;
+    }
+    case "ellipse": {
+      const cx = number(attrs.cx);
+      const cy = number(attrs.cy);
+      const rx = number(attrs.rx);
+      const ry = number(attrs.ry);
+      local = { minX: cx - rx, minY: cy - ry, maxX: cx + rx, maxY: cy + ry };
+      break;
+    }
+    case "line": {
+      const x1 = number(attrs.x1);
+      const y1 = number(attrs.y1);
+      const x2 = number(attrs.x2);
+      const y2 = number(attrs.y2);
+      local = {
+        minX: Math.min(x1, x2),
+        minY: Math.min(y1, y2),
+        maxX: Math.max(x1, x2),
+        maxY: Math.max(y1, y2),
+      };
+      break;
+    }
+    case "polyline":
+    case "polygon": {
+      const values = numbersIn(attrs.points ?? "");
+      if (values.length < 2) return undefined;
+      const b = emptyBounds();
+      for (let k = 0; k + 1 < values.length; k += 2) {
+        extend(b, values[k] ?? 0, values[k + 1] ?? 0);
+      }
+      local = b;
+      break;
+    }
+    case "path": {
+      if (!attrs.d) return undefined;
+      local = pathBounds(attrs.d);
+      if (!local) return null;
+      break;
+    }
+    default:
+      // <use>, <text>, <image>, <foreignObject>, unknown: not measurable here.
+      return null;
+  }
+  if (strokePad > 0) {
+    local = {
+      minX: local.minX - strokePad,
+      minY: local.minY - strokePad,
+      maxX: local.maxX + strokePad,
+      maxY: local.maxY + strokePad,
+    };
+  }
+  return transformBounds(local, matrix);
+}
+
+// ---------------------------------------------------------------- split
+
+function attrsToString(attrs: Attrs, skip: Set<string>): string {
+  return Object.entries(attrs)
+    .filter(([key]) => !skip.has(key))
+    .map(([key, value]) => ` ${key}="${value.replace(/"/g, "&quot;")}"`)
+    .join("");
+}
+
+function round(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/**
+ * Split an already-sanitised SVG into one part per top-level drawable.
+ * Returns null when there is nothing to split (one drawable) or when some
+ * part cannot be measured; the caller then places the SVG whole.
+ */
+export function splitSvgParts(svg: string): SvgPart[] | null {
+  const root = parseElements(svg);
+  if (!root || root.tag !== "svg") return null;
+
+  // Presentation attributes on the root (fill="none", stroke=…) apply to
+  // every child, so each part re-wraps its child in a <g> that carries them.
+  const rootPresentation = attrsToString(root.attrs, ROOT_VIEWPORT_ATTRS);
+  const wrappers: string[] = rootPresentation ? [`<g${rootPresentation}>`] : [];
+  let inherited: Inherited = {
+    matrix: IDENTITY,
+    strokePad: strokePadFor(root.attrs, 0),
+  };
+
+  const shared: string[] = [];
+  let drawables: Node[] = [];
+  for (const child of root.children) {
+    if (SHARED_TAGS.has(child.tag)) shared.push(child.outer);
+    else drawables.push(child);
+  }
+
+  // A single enclosing <g> is how agents wrap "the whole drawing"; descend
+  // into it, carrying its attributes (transform included) onto each part.
+  for (;;) {
+    const group = drawables.length === 1 ? drawables[0] : undefined;
+    if (!group || group.tag !== "g") break;
+    const own = parseTransform(group.attrs.transform);
+    if (!own) return null;
+    const attrs = attrsToString(group.attrs, new Set(["id"]));
+    if (attrs) wrappers.push(`<g${attrs}>`);
+    inherited = {
+      matrix: multiply(inherited.matrix, own),
+      strokePad: strokePadFor(group.attrs, inherited.strokePad),
+    };
+    drawables = [];
+    for (const child of group.children) {
+      if (SHARED_TAGS.has(child.tag)) shared.push(child.outer);
+      else drawables.push(child);
+    }
+  }
+  if (drawables.length < 2) return null;
+
+  const parts: SvgPart[] = [];
+  const sharedMarkup = shared.join("");
+  const open = wrappers.join("");
+  const close = "</g>".repeat(wrappers.length);
+  for (const node of drawables) {
+    const bounds = nodeBounds(node, inherited);
+    if (bounds === null) return null;
+    if (bounds === undefined) continue;
+    const width = Math.max(1, bounds.maxX - bounds.minX);
+    const height = Math.max(1, bounds.maxY - bounds.minY);
+    const box: SvgBox = {
+      minX: round(bounds.minX),
+      minY: round(bounds.minY),
+      width: round(width),
+      height: round(height),
+    };
+    const name = node.attrs["data-name"] || node.attrs.id || undefined;
+    parts.push({
+      svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box.minX} ${box.minY} ${box.width} ${box.height}">${sharedMarkup}${open}${node.outer}${close}</svg>`,
+      box,
+      ...(name ? { name } : {}),
+    });
+  }
+  return parts.length >= 2 ? parts : null;
 }

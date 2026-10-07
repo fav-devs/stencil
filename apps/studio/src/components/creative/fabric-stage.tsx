@@ -7,10 +7,13 @@ import {
   Circle,
   Ellipse,
   FabricImage,
+  FixedLayout,
   Group,
+  LayoutManager,
   Line,
   loadSVGFromString,
   Path,
+  Point,
   Rect,
   Shadow,
   StaticCanvas,
@@ -32,7 +35,9 @@ import type {
   CreativeTagElement,
   CreativePixelateEffect,
   CreativePage,
+  CreativeShadow,
   CreativeTextElement,
+  CreativeTextSpan,
 } from "@/lib/creative/document";
 import {
   capStrokePoints,
@@ -223,9 +228,22 @@ function drawingFingerprint(element: CreativeDrawingElement) {
 
 /** Apply the transform/typography props that don't require a rebuild. */
 function patchFabricObject(object: FabricObject, element: CreativeElement) {
+  // A child of a live ActiveSelection (or any group) keeps its coordinates
+  // relative to that parent. Writing the document's canvas coordinates onto
+  // it straight moved the object by the selection's centre — which is how
+  // text jumped after grouping or a multi-select drag: the late font reflow
+  // patched every text element while the restored selection was still
+  // active. Map the document position into the parent's space instead.
+  const parent = (object as FabricObject & { group?: FabricObject }).group;
+  const position = parent
+    ? util.transformPoint(
+        new Point(element.x, element.y),
+        util.invertTransform(parent.calcTransformMatrix()),
+      )
+    : new Point(element.x, element.y);
   object.set({
-    left: element.x,
-    top: element.y,
+    left: position.x,
+    top: position.y,
     angle: element.rotation,
     opacity: element.opacity,
     selectable: !element.locked,
@@ -258,6 +276,7 @@ function patchFabricObject(object: FabricObject, element: CreativeElement) {
         fill: element.fill,
         stroke: element.stroke,
         strokeWidth: element.strokeWidth,
+        shadow: fabricShadow(element.shadow),
       });
     } else if (object instanceof Rect) {
       object.set({
@@ -270,17 +289,110 @@ function patchFabricObject(object: FabricObject, element: CreativeElement) {
         fill: element.fill,
         stroke: element.stroke,
         strokeWidth: element.strokeWidth,
+        shadow: fabricShadow(element.shadow),
       });
     } else if (object instanceof Path) {
       object.set({
         fill: element.fill,
         stroke: element.stroke,
         strokeWidth: element.strokeWidth,
+        shadow: fabricShadow(element.shadow),
       });
     }
+  } else if (element.type === "vector") {
+    object.set({ shadow: fabricShadow(element.shadow) });
   }
 
   object.setCoords();
+}
+
+/** The document's drop shadow as a fabric Shadow, or null when off. */
+function fabricShadow(shadow: CreativeShadow | undefined): Shadow | null {
+  return shadow?.enabled
+    ? new Shadow({
+        color: shadow.color,
+        blur: shadow.blur,
+        offsetX: shadow.offsetX,
+        offsetY: shadow.offsetY,
+      })
+    : null;
+}
+
+/**
+ * Per-character styling from the element's spans. Applied only while the
+ * spans still spell the element's text, so a stale run list (text edited
+ * elsewhere without updating it) degrades to the element-wide style instead
+ * of colouring the wrong characters.
+ */
+function applyTextSpans(object: Textbox, element: CreativeTextElement) {
+  object.styles = {};
+  const spans = element.spans;
+  if (!spans?.length) return;
+  if (spans.map((span) => span.text).join("") !== element.text) return;
+  let offset = 0;
+  for (const span of spans) {
+    const style: Record<string, string | boolean> = {};
+    if (span.fontWeight) style.fontWeight = span.fontWeight;
+    if (span.fill) style.fill = span.fill;
+    if (span.italic) style.fontStyle = "italic";
+    if (span.underline) style.underline = true;
+    if (span.strikethrough) style.linethrough = true;
+    if (span.text.length && Object.keys(style).length) {
+      object.setSelectionStyles(style, offset, offset + span.text.length);
+    }
+    offset += span.text.length;
+  }
+}
+
+/**
+ * Read a textbox's per-character styles back into spans after an in-place
+ * edit, so bold words survive typing around them. Returns null when nothing
+ * differs from the element-wide style (the spans should be cleared) and
+ * undefined when the textbox never carried any styling (nothing to write).
+ */
+function spansFromTextbox(
+  object: Textbox,
+  element: CreativeTextElement,
+): CreativeTextSpan[] | null | undefined {
+  const text = object.text ?? "";
+  const hasStyles = Object.keys(object.styles ?? {}).length > 0;
+  if (!hasStyles && !element.spans?.length) return undefined;
+  const runs: CreativeTextSpan[] = [];
+  let styled = false;
+  const sameRun = (a: CreativeTextSpan, b: CreativeTextSpan) =>
+    a.fontWeight === b.fontWeight &&
+    a.fill === b.fill &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.strikethrough === b.strikethrough;
+  for (let index = 0; index < text.length; index += 1) {
+    const raw = object.getStyleAtPosition(index) as {
+      fontWeight?: string | number;
+      fill?: unknown;
+      fontStyle?: string;
+      underline?: boolean;
+      linethrough?: boolean;
+    };
+    const weight =
+      raw.fontWeight === undefined ? undefined : String(raw.fontWeight);
+    const run: CreativeTextSpan = {
+      text: text[index],
+      ...(weight && weight !== element.fontWeight
+        ? { fontWeight: weight as CreativeTextSpan["fontWeight"] }
+        : {}),
+      ...(typeof raw.fill === "string" && raw.fill !== element.fill
+        ? { fill: raw.fill }
+        : {}),
+      ...(raw.fontStyle === "italic" ? { italic: true } : {}),
+      ...(raw.underline ? { underline: true } : {}),
+      ...(raw.linethrough ? { strikethrough: true } : {}),
+    };
+    if (Object.keys(run).length > 1) styled = true;
+    const last = runs[runs.length - 1];
+    if (last && sameRun(last, run)) last.text += run.text;
+    else runs.push(run);
+  }
+  return styled ? runs : null;
 }
 
 /** Flip and shadow ride on the fabric object, so they never re-rasterise. */
@@ -359,15 +471,10 @@ function applyTextStyle(object: Textbox, element: CreativeTextElement) {
     stroke: outline ? outline.color : null,
     strokeWidth: outline ? outline.width : 0,
     paintFirst: "stroke",
-    shadow: element.shadow?.enabled
-      ? new Shadow({
-          color: element.shadow.color,
-          blur: element.shadow.blur,
-          offsetX: element.shadow.offsetX,
-          offsetY: element.shadow.offsetY,
-        })
-      : null,
+    shadow: fabricShadow(element.shadow),
   });
+  // Mid-edit the live styles are authoritative for the same reason the text is.
+  if (!editing) applyTextSpans(object, element);
 }
 
 /** Fit point text to its longest explicit line without exceeding the page. */
@@ -437,6 +544,8 @@ type FabricStageProps = {
     elementId: string,
     text: string,
     dimensions?: { width: number; height: number },
+    /** Null clears mixed styling; undefined leaves the spans untouched. */
+    spans?: CreativeTextSpan[] | null,
   ): void;
   /**
    * A free image was released over a frame. The workspace owns the document
@@ -1146,16 +1255,21 @@ export const FabricStage = forwardRef<FabricStageHandle, FabricStageProps>(
         const id = selectedId(target);
         if (!id) return;
         const entry = renderedRef.current.get(id);
+        const textElement =
+          entry?.element.type === "text" && target instanceof Textbox
+            ? entry.element
+            : undefined;
         callbacksRef.current.onTextChange(
           id,
           target.text ?? "",
-          entry?.element.type === "text" &&
-            entry.element.autoWidth &&
-            target instanceof Textbox
+          textElement?.autoWidth && target instanceof Textbox
             ? {
                 width: Math.round(target.width),
                 height: Math.max(1, Math.round(target.height)),
               }
+            : undefined,
+          textElement && target instanceof Textbox
+            ? spansFromTextbox(target, textElement)
             : undefined,
         );
       });
@@ -1802,6 +1916,7 @@ async function createFabricObject(
       fill: element.fill,
       stroke: element.stroke,
       strokeWidth: element.strokeWidth,
+      shadow: fabricShadow(element.shadow),
     });
   }
 
@@ -1815,6 +1930,7 @@ async function createFabricObject(
           stroke: element.stroke,
           strokeWidth: element.strokeWidth,
           strokeUniform: true,
+          shadow: fabricShadow(element.shadow),
         },
       );
       return path;
@@ -1828,6 +1944,7 @@ async function createFabricObject(
       fill: element.fill,
       stroke: element.stroke,
       strokeWidth: element.strokeWidth,
+      shadow: fabricShadow(element.shadow),
     });
   }
 
@@ -1846,14 +1963,72 @@ async function createFabricObject(
     if (objects.length === 0) {
       throw new Error("The vector does not contain any renderable objects.");
     }
-    const vector = util.groupSVGElements(objects, parsed.options);
+    // Agent-drawn graphics are authored against their viewBox: the element
+    // box IS the viewBox, exactly as a browser draws an <svg>. The group is
+    // pinned to the viewBox size (fixed layout), every shape keeps its
+    // authored position inside it, and anything past the edge is clipped.
+    // Strokes that straddle the edge therefore no longer widen the group, so
+    // two graphics that share a viewBox (a card and its shadow) line up when
+    // given the same box. Library icons keep the content-bounds behaviour
+    // users sized them by.
+    const parsedOptions = parsed.options as {
+      width?: number;
+      height?: number;
+      viewBoxWidth?: number;
+      viewBoxHeight?: number;
+    };
+    const boxWidth = parsedOptions.width || parsedOptions.viewBoxWidth;
+    const boxHeight = parsedOptions.height || parsedOptions.viewBoxHeight;
+    const pinToViewBox =
+      element.source.provider === "stencil" &&
+      boxWidth !== undefined &&
+      boxHeight !== undefined &&
+      boxWidth > 0 &&
+      boxHeight > 0;
+    // Always a Group, even for a single shape: the element's own opacity is
+    // applied to the group, so a path's opacity/fill-opacity from the SVG
+    // survives instead of being overwritten by `shared.opacity`.
+    let vector: Group;
+    if (pinToViewBox) {
+      const centers = objects.map((object) => object.getCenterPoint());
+      vector = new Group(objects, {
+        layoutManager: new LayoutManager(new FixedLayout()),
+        width: boxWidth,
+        height: boxHeight,
+      });
+      // Children are positioned relative to the group's centre; restore the
+      // viewBox coordinates the SVG was drawn in.
+      objects.forEach((object, index) => {
+        object.setPositionByOrigin(
+          new Point(
+            centers[index].x - boxWidth / 2,
+            centers[index].y - boxHeight / 2,
+          ),
+          "center",
+          "center",
+        );
+        object.setCoords();
+      });
+      vector.clipPath = new Rect({
+        left: -boxWidth / 2,
+        top: -boxHeight / 2,
+        originX: "left",
+        originY: "top",
+        width: boxWidth,
+        height: boxHeight,
+      });
+    } else {
+      vector = new Group(objects);
+    }
     const naturalWidth = vector.width || 1;
     const naturalHeight = vector.height || 1;
     vector.set({
       ...shared,
       scaleX: element.width / naturalWidth,
       scaleY: element.height / naturalHeight,
+      shadow: fabricShadow(element.shadow),
     });
+    vector.setCoords();
     return vector;
   }
 

@@ -101,6 +101,7 @@ import {
   type CreativePagerProps,
   type CreativePage,
   type CreativePreset,
+  type CreativeShadow,
   type CreativeTextElement,
 } from "@/lib/creative/document";
 import type { CreativeLibraryAsset } from "@/lib/creative/element-library";
@@ -4252,7 +4253,7 @@ export function CreativeWorkspace({
         updateElement(elementId, changes);
       }}
       onTransforms={updateMultipleElements}
-      onTextChange={(elementId, text, dimensions) => {
+      onTextChange={(elementId, text, dimensions, spans) => {
         dispatchWith((current) => {
           const page = current.pages.find((candidate) =>
             candidate.elements.some((element) => element.id === elementId),
@@ -4266,7 +4267,7 @@ export function CreativeWorkspace({
               type: "text.update",
               pageId: page.id,
               elementId,
-              changes: { text },
+              changes: { text, ...(spans === undefined ? {} : { spans }) },
             }),
             ...(dimensions && element.autoWidth
               ? [
@@ -7430,6 +7431,63 @@ function EffectTile({
   );
 }
 
+/** Drop shadow controls shared by shapes and vectors. */
+function ShadowSection({
+  shadow: current,
+  onChange,
+}: {
+  shadow: CreativeShadow | undefined;
+  onChange(changes: Record<string, unknown>): void;
+}) {
+  const shadow = current ?? DEFAULT_IMAGE_SHADOW;
+  return (
+    <InspectorSection title="Shadow">
+      <EffectToggle
+        label="Drop shadow"
+        enabled={current?.enabled ?? false}
+        onToggle={(enabled) => onChange({ shadow: { ...shadow, enabled } })}
+      />
+      {current?.enabled ? (
+        <>
+          <Field label="Shadow color">
+            <ColorControl
+              value={shadow.color}
+              onChange={(color) => onChange({ shadow: { ...shadow, color } })}
+            />
+          </Field>
+          <div className="grid grid-cols-3 gap-2">
+            <NumberField
+              label="Blur"
+              value={shadow.blur}
+              min={0}
+              max={120}
+              onChange={(blur) => onChange({ shadow: { ...shadow, blur } })}
+            />
+            <NumberField
+              label="X"
+              value={shadow.offsetX}
+              min={-200}
+              max={200}
+              onChange={(offsetX) =>
+                onChange({ shadow: { ...shadow, offsetX } })
+              }
+            />
+            <NumberField
+              label="Y"
+              value={shadow.offsetY}
+              min={-200}
+              max={200}
+              onChange={(offsetY) =>
+                onChange({ shadow: { ...shadow, offsetY } })
+              }
+            />
+          </div>
+        </>
+      ) : null}
+    </InspectorSection>
+  );
+}
+
 function EffectToggle({
   label,
   enabled,
@@ -8388,16 +8446,22 @@ function ElementInspector({
               />
             </InspectorSection>
           ) : null}
+          <ShadowSection shadow={element.shadow} onChange={onTypedChange} />
         </>
       ) : null}
 
-      {element.type === "vector" && element.recolorable ? (
-        <InspectorSection title="Color">
-          <ColorControl
-            value={element.fill}
-            onChange={(fill) => onTypedChange({ fill })}
-          />
-        </InspectorSection>
+      {element.type === "vector" ? (
+        <>
+          {element.recolorable ? (
+            <InspectorSection title="Color">
+              <ColorControl
+                value={element.fill}
+                onChange={(fill) => onTypedChange({ fill })}
+              />
+            </InspectorSection>
+          ) : null}
+          <ShadowSection shadow={element.shadow} onChange={onTypedChange} />
+        </>
       ) : null}
 
       {element.type === "drawing" ? (
